@@ -1,0 +1,173 @@
+{% extends "base.html" %}
+{% block title %}المحاسبة{% endblock %}
+{% block head %}
+<style>
+    .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 28px; }
+    .card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+    .card small { color: var(--muted); font-size: 13px; }
+    .card .val { font-size: 24px; font-weight: 700; margin-top: 6px; direction: ltr; text-align: right; }
+    .income { color: var(--green); } .expense { color: var(--red); } .balance { color: var(--cyan); }
+    .add-row { display: grid; grid-template-columns: 1fr 2fr 1fr auto; gap: 10px; align-items: end; }
+    .add-row form { display: contents; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 12px 10px; text-align: right; font-size: 14px; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 500; font-size: 13px; }
+    td.amt { direction: ltr; text-align: right; font-weight: 600; }
+    .tag { padding: 3px 10px; border-radius: 20px; font-size: 12px; }
+    .tag.income { background: rgba(52,211,153,.12); }
+    .tag.expense { background: rgba(248,113,113,.12); }
+    .table-wrap { overflow-x: auto; }
+    @media (max-width: 700px) {
+        .cards { grid-template-columns: 1fr; }
+        .add-row { grid-template-columns: 1fr; }
+    }
+</style>
+{% endblock %}
+{% block body %}
+<div class="container">
+    <div class="icon">📊</div>
+    <h1>المحاسبة</h1>
+    <p class="subtitle">تتبّع الإيرادات والمصروفات بسهولة</p>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+        {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+    {% endwith %}
+
+    <div id="message" class="flash" role="status" hidden></div>
+
+    <div class="cards">
+        <div class="card"><small>الإيرادات</small><div class="val income" id="sum-income">0.00</div></div>
+        <div class="card"><small>المصروفات</small><div class="val expense" id="sum-expense">0.00</div></div>
+        <div class="card"><small>الرصيد</small><div class="val balance" id="sum-balance">0.00</div></div>
+    </div>
+
+    <h2>إضافة عملية</h2>
+    <div class="add-row">
+        <form id="add-form">
+            <div class="group">
+                <label>النوع</label>
+                <select name="type">
+                    <option value="income">إيراد</option>
+                    <option value="expense">مصروف</option>
+                </select>
+            </div>
+            <div class="group">
+                <label>الوصف</label>
+                <input type="text" name="title" placeholder="مثال: فاتورة كهرباء" required>
+            </div>
+            <div class="group">
+                <label>المبلغ</label>
+                <input type="number" name="amount" step="0.01" min="0.01" placeholder="0.00" required>
+            </div>
+            <button class="btn" type="submit">+ إضافة</button>
+        </form>
+    </div>
+
+    <div class="divider"></div>
+
+    <h2>العمليات</h2>
+    <div class="table-wrap" id="table-wrap" hidden>
+        <table>
+            <thead><tr><th>النوع</th><th>الوصف</th><th>المبلغ</th><th>التاريخ</th><th></th></tr></thead>
+            <tbody id="rows"></tbody>
+        </table>
+    </div>
+    <div class="empty" id="empty" hidden>لا توجد عمليات بعد. أضف أول عملية 💼</div>
+</div>
+
+<!-- شكل الصف الواحد في الجدول، ينسخه JavaScript لكل عملية -->
+<template id="row-template">
+    <tr>
+        <td><span class="tag"></span></td>
+        <td class="title"></td>
+        <td class="amt"></td>
+        <td class="date" style="color:var(--muted);direction:ltr;text-align:right"></td>
+        <td><button class="btn danger sm" type="button">حذف</button></td>
+    </tr>
+</template>
+
+<script>
+const TRANSACTIONS_URL = "{{ url_for('api_list_transactions') }}";
+const SUMMARY_URL = "{{ url_for('api_summary') }}";
+const LOGIN_URL = "{{ url_for('login') }}";
+const $ = id => document.getElementById(id);
+
+// يرسل طلباً إلى الـ API ويرجع البيانات (JSON)
+async function api(url, method = "GET", body) {
+    const options = { method };
+    if (body) {
+        options.headers = { "Content-Type": "application/json" };
+        options.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, options);
+    if (res.status === 401) {          // انتهت الجلسة
+        location.href = LOGIN_URL;
+        throw new Error("login required");
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+}
+
+function showMessage(text, type) {
+    $("message").textContent = text;
+    $("message").className = "flash " + type;
+    $("message").hidden = false;
+}
+
+function buildRow(t) {
+    const row = $("row-template").content.cloneNode(true);
+    const isIncome = t.type === "income";
+    const tag = row.querySelector(".tag");
+    tag.classList.add(t.type);
+    tag.textContent = isIncome ? "إيراد" : "مصروف";
+    row.querySelector(".title").textContent = t.title;
+    const amt = row.querySelector(".amt");
+    amt.classList.add(t.type);
+    amt.textContent = (isIncome ? "+" : "-") + t.amount.toFixed(2);
+    row.querySelector(".date").textContent = t.created_at;
+    row.querySelector("button").addEventListener("click", () => removeTransaction(t.id));
+    return row;
+}
+
+// يقرأ العمليات والمجاميع من الـ API ويعرضها
+async function refresh() {
+    const [list, sum] = await Promise.all([api(TRANSACTIONS_URL), api(SUMMARY_URL)]);
+    $("sum-income").textContent = sum.income.toFixed(2);
+    $("sum-expense").textContent = sum.expense.toFixed(2);
+    $("sum-balance").textContent = sum.balance.toFixed(2);
+    $("rows").replaceChildren(...list.map(buildRow));
+    $("table-wrap").hidden = list.length === 0;
+    $("empty").hidden = list.length > 0;
+}
+
+async function removeTransaction(id) {
+    if (!confirm("حذف هذه العملية؟")) return;
+    try {
+        await api(TRANSACTIONS_URL + "/" + id, "DELETE");
+        await refresh();
+        showMessage("تم حذف العملية.", "success");
+    } catch (err) {
+        showMessage("تعذر حذف العملية.", "error");
+    }
+}
+
+$("add-form").addEventListener("submit", async event => {
+    event.preventDefault();            // منع إعادة تحميل الصفحة
+    const form = event.target;
+    const button = form.querySelector("button");
+    button.disabled = true;
+    try {
+        await api(TRANSACTIONS_URL, "POST", Object.fromEntries(new FormData(form)));
+        form.reset();
+        await refresh();
+        showMessage("تمت إضافة العملية.", "success");
+    } catch (err) {
+        showMessage("تحقق من بيانات العملية.", "error");
+    } finally {
+        button.disabled = false;
+    }
+});
+
+refresh().catch(() => showMessage("تعذر تحميل العمليات.", "error"));
+</script>
+{% endblock %}
